@@ -2,7 +2,7 @@ import { computeStitchLayout, destinationY, visibleSliceHeight } from './lib/sti
 import type { CaptureSlice, StitchRequest, StitchResponse } from './shared/types';
 
 chrome.runtime.onMessage.addListener((message: StitchRequest, _sender, sendResponse) => {
-  if (message.type !== 'STITCH_SCREENSHOTS') {
+  if (!message || message.type !== 'STITCH_SCREENSHOTS') {
     return false;
   }
 

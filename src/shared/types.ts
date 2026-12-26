@@ -71,6 +71,7 @@ export interface StitchResponse {
   width: number;
   height: number;
   scaled: boolean;
+  error?: string;
 }
 
 export type BackgroundRequest =

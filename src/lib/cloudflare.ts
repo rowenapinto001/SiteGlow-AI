@@ -234,8 +234,9 @@ async function prepareImageForCloudflare(dataUrl: string, targetWidth: number, t
     return dataUrl;
   }
 
+  let image: ImageBitmap | undefined;
   try {
-    const image = await loadBitmap(dataUrl);
+    image = await loadBitmap(dataUrl);
     const canvas = new OffscreenCanvas(targetWidth, targetHeight);
     const context = canvas.getContext('2d');
     if (!context) return dataUrl;
@@ -257,12 +258,16 @@ async function prepareImageForCloudflare(dataUrl: string, targetWidth: number, t
     return await blobToDataUrl(blob);
   } catch {
     return dataUrl;
+  } finally {
+    image?.close();
   }
 }
 
 async function blendRedesignWithSource(beforeDataUrl: string, aiDataUrl: string, instructions = ''): Promise<string> {
+  let before: ImageBitmap | undefined;
+  let ai: ImageBitmap | undefined;
   try {
-    const [before, ai] = await Promise.all([
+    [before, ai] = await Promise.all([
       loadBitmap(beforeDataUrl),
       loadBitmap(aiDataUrl)
     ]);
@@ -292,6 +297,9 @@ async function blendRedesignWithSource(beforeDataUrl: string, aiDataUrl: string,
     return await blobToDataUrl(blob);
   } catch {
     return aiDataUrl;
+  } finally {
+    before?.close();
+    ai?.close();
   }
 }
 
@@ -550,11 +558,15 @@ function clampToMultiple(value: number, min: number, max: number, multiple: numb
   return Math.round(clamped / multiple) * multiple;
 }
 
-function blobToDataUrl(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result));
-    reader.onerror = () => reject(new Error('Could not read the Cloudflare image response.'));
-    reader.readAsDataURL(blob);
-  });
+export async function blobToDataUrl(blob: Blob): Promise<string> {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const chunkSize = 0x8000;
+  let binary = '';
+
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize));
+  }
+
+  const mimeType = blob.type.split(';')[0].trim() || 'image/png';
+  return `data:${mimeType};base64,${btoa(binary)}`;
 }

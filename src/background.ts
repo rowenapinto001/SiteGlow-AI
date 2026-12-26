@@ -31,6 +31,10 @@ chrome.action.onClicked.addListener((tab) => {
 });
 
 chrome.runtime.onMessage.addListener((request: BackgroundRequest, _sender, sendResponse) => {
+  if (!request || typeof request !== 'object' || !('type' in request)) {
+    return false;
+  }
+
   handleMessage(request)
     .then((data) => sendResponse({ ok: true, data }))
     .catch((error) => sendResponse({ ok: false, error: toSiteGlowError(error) }));
@@ -71,13 +75,13 @@ async function configureSidePanel(): Promise<void> {
 }
 
 async function openSidePanel(windowId?: number): Promise<void> {
-  await configureSidePanel();
-
   if (windowId) {
+    // Call synchronously before any await so Chrome preserves the user gesture.
     await chrome.sidePanel.open({ windowId });
     return;
   }
 
+  await configureSidePanel();
   const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (activeTab?.windowId) {
     await chrome.sidePanel.open({ windowId: activeTab.windowId });
@@ -86,8 +90,13 @@ async function openSidePanel(windowId?: number): Promise<void> {
 
 async function testCloudflareConnection(payload?: { accountId?: string; apiToken?: string; model?: string }) {
   const config = await getPrivateConfig();
-  const accountId = payload?.accountId?.trim() || config.cloudflareAccountId;
-  const apiToken = payload?.apiToken?.trim() || config.cloudflareToken;
+  const inputAccountId = payload?.accountId?.trim();
+  const inputApiToken = payload?.apiToken?.trim();
+  const accountId = inputAccountId || config.cloudflareAccountId;
+  const apiToken = inputApiToken || config.cloudflareToken;
+  const testingUnsaved = Boolean(
+    inputApiToken || (inputAccountId && inputAccountId !== config.cloudflareAccountId)
+  );
 
   if (!accountId || !apiToken) {
     throw new SiteGlowException({
@@ -99,7 +108,9 @@ async function testCloudflareConnection(payload?: { accountId?: string; apiToken
   try {
     return { ...await validateCloudflareConnection({ accountId, apiToken }), testedAt: new Date().toISOString() };
   } catch (error) {
-    await markConnectionInactive();
+    if (!testingUnsaved) {
+      await markConnectionInactive();
+    }
     throw error;
   }
 }
@@ -120,6 +131,9 @@ async function captureWebsite(inputUrl: string): Promise<CapturedPage> {
   const tab = await chrome.tabs.create({ url, active: true });
 
   if (!tab.id || !tab.windowId) {
+    if (tab.id) {
+      await chrome.tabs.remove(tab.id).catch(() => undefined);
+    }
     throw new SiteGlowException({
       code: 'capture_tab_failed',
       message: 'Chrome could not open a capture tab for this URL.'
@@ -179,53 +193,91 @@ async function stitchSlices(slices: CaptureSlice[]): Promise<StitchResponse> {
     throw new SiteGlowException({
       code: 'stitch_failed',
       message: 'Chrome could not stitch the full-page screenshot.',
-      detail: JSON.stringify(response)
+      detail: response?.error || JSON.stringify(response)
     });
   }
 
   return response;
 }
 
-async function ensureOffscreenDocument(): Promise<void> {
-  const offscreenUrl = chrome.runtime.getURL('offscreen.html');
+let creatingOffscreen: Promise<void> | null = null;
 
-  if (await chrome.offscreen.hasDocument()) {
+async function ensureOffscreenDocument(): Promise<void> {
+  if (creatingOffscreen) {
+    await creatingOffscreen;
     return;
   }
 
-  await chrome.offscreen.createDocument({
-    url: offscreenUrl,
-    reasons: [chrome.offscreen.Reason.BLOBS],
-    justification: 'Stitch full-page website screenshots with canvas before sending them to the selected AI provider.'
-  });
+  const pending = (async () => {
+    if (await chrome.offscreen.hasDocument()) {
+      return;
+    }
+
+    await chrome.offscreen.createDocument({
+      url: chrome.runtime.getURL('offscreen.html'),
+      reasons: [chrome.offscreen.Reason.BLOBS],
+      justification: 'Stitch full-page website screenshots with canvas before sending them to the selected AI provider.'
+    });
+  })();
+
+  creatingOffscreen = pending;
+  try {
+    await pending;
+  } finally {
+    creatingOffscreen = null;
+  }
 }
 
 function waitForTabComplete(tabId: number): Promise<void> {
   return new Promise((resolve, reject) => {
+    let settled = false;
+
+    const cleanup = () => {
+      clearTimeout(timeout);
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      chrome.tabs.onRemoved.removeListener(onRemoved);
+    };
+
+    const finish = (error?: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (error !== undefined) {
+        reject(error);
+      } else {
+        resolve();
+      }
+    };
+
     const timeout = setTimeout(() => {
-      chrome.tabs.onUpdated.removeListener(listener);
-      reject(new SiteGlowException({
+      finish(new SiteGlowException({
         code: 'capture_timeout',
         message: 'The website took too long to load for capture.'
       }));
     }, 30_000);
 
-    const listener = (updatedTabId: number, changeInfo: chrome.tabs.OnUpdatedInfo) => {
+    const onUpdated = (updatedTabId: number, changeInfo: chrome.tabs.OnUpdatedInfo) => {
       if (updatedTabId === tabId && changeInfo.status === 'complete') {
-        clearTimeout(timeout);
-        chrome.tabs.onUpdated.removeListener(listener);
-        resolve();
+        finish();
       }
     };
 
-    chrome.tabs.onUpdated.addListener(listener);
+    const onRemoved = (removedTabId: number) => {
+      if (removedTabId === tabId) {
+        finish(new SiteGlowException({
+          code: 'capture_tab_closed',
+          message: 'The capture tab was closed before the screenshot finished.'
+        }));
+      }
+    };
+
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs.onRemoved.addListener(onRemoved);
     chrome.tabs.get(tabId).then((tab) => {
       if (tab.status === 'complete') {
-        clearTimeout(timeout);
-        chrome.tabs.onUpdated.removeListener(listener);
-        resolve();
+        finish();
       }
-    }).catch(reject);
+    }).catch((error) => finish(error));
   });
 }
 
@@ -267,7 +319,7 @@ async function scrollTabTo(tabId: number, y: number): Promise<void> {
     target: { tabId },
     args: [y],
     func: (scrollY: number) => {
-      window.scrollTo(0, scrollY);
+      window.scrollTo({ top: scrollY, left: 0, behavior: 'instant' });
     }
   });
 }

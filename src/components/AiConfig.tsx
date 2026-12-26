@@ -52,19 +52,24 @@ export function AiConfig({ config, onConfigChange }: AiConfigProps) {
     setBusy('test');
     setError(null);
     setMessage(null);
+    const trimmedAccountId = cloudflareAccountId.trim();
+    const trimmedToken = cloudflareToken.trim();
+    const testingUnsaved = Boolean(
+      trimmedToken || (trimmedAccountId && trimmedAccountId !== (config.cloudflareAccountId || ''))
+    );
 
     try {
       const result = await sendToBackground<{ message: string }>({
         type: 'TEST_CLOUDFLARE',
         payload: {
-          accountId: cloudflareAccountId,
-          apiToken: cloudflareToken || undefined,
+          accountId: trimmedAccountId || undefined,
+          apiToken: trimmedToken || undefined,
           model: cloudflareModel
         }
       });
 
-      if (cloudflareToken) {
-        setMessage(`${result.message} Validate & Save to use this token for redesigns.`);
+      if (testingUnsaved) {
+        setMessage(`${result.message} Validate & Save to use these credentials for redesigns.`);
       } else {
         const next = await sendToBackground<PublicConfig>({ type: 'GET_CONFIG' });
         onConfigChange(next.connectionState === 'active' ? next : { ...next, connectionState: 'active' });
@@ -72,7 +77,9 @@ export function AiConfig({ config, onConfigChange }: AiConfigProps) {
       }
     } catch (caught) {
       setError(caught as SiteGlowError);
-      onConfigChange({ ...config, connectionState: 'inactive' });
+      if (!testingUnsaved) {
+        onConfigChange({ ...config, connectionState: 'inactive' });
+      }
     } finally {
       setBusy(null);
     }
