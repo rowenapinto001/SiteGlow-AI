@@ -38,11 +38,5 @@
   "host_permissions": [
     "<all_urls>",
     "https://api.cloudflare.com/*"
-  ],
-  "web_accessible_resources": [
-    {
-      "resources": ["offscreen.html"],
-      "matches": ["<all_urls>"]
-    }
   ]
 }
